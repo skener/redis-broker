@@ -17,38 +17,55 @@ use RedisBroker\Consumer;
 use RedisBroker\Envelope;
 use RedisBroker\QueueFullException;
 
+function redisBroker(?array $options = []): Broker
+{
+    static $instance = null;
+    if ($instance === null) {
+        $instance = new Broker(
+            [
+                'host' => (string)$options['host'],
+                'port' => (int)$options['port'],
+                'database' => (int)$options['database'],
+                'maxLen' => $options['maxLen'],
+                'retries' => $options['retries'],
+                'dlq' => $options['dlq']
+            ] + $options
+        );
+    }
+    return $instance;
+}
 
-
-$broker = new RedisBroker\Broker([
+$broker = redisBroker([
     'host' => '127.0.0.1',          // port 6379, db 0 by default
+    'port' => 6379,
     'maxLen' => 10_000,             // per-route XLEN cap -> back-pressure
     'retries' => 3,                 // total attempts per message (first included)
     'dlq' => false,                 // true -> br:dlq:{route} on exhaustion
     'bulkheadMaxPublishers' => null,// int -> SysV semaphore caps concurrent producers
 ]);
 
-//$producer = $broker->producer(['publishTimeoutMs' => 30_000]);
-//for ($i = 1; $i <= 10; $i++) {
-//    $body = json_encode(['orderId' => $i, 'status' => 'new']);
-//    $producer->publish('orders.imported', $body);
-//    $producer->publish('orders.sent', $body);
-//}
+$producer = $broker->producer(['publishTimeoutMs' => 30_000]);
+for ($i = 1; $i <= 10; $i++) {
+   $body = json_encode(['orderId' => $i, 'status' => 'new']);
+   $producer->publish('orders.imported', $body);
+   $producer->publish('orders.sent', $body);
+}
 
-//$consumer = $broker->consumer([
-//    'handlers' => [
-//        'orders.imported' => function (string $body, array $envelope): void {
-//            // $envelope: uuid, route, body, attempt, producer, publishedAtMs
-//            var_dump($envelope['route'], $envelope['body'], $envelope['producer']);
-//        },
-//        'orders.sent' => function (string $body, array $envelope): void {
-//            // $envelope: uuid, route, body, attempt, producer, publishedAtMs
-//            var_dump($envelope['route'], $envelope['body'], $envelope['producer']);
-//        },
-//    ],
-//    'blockMs' => 5_000,       // XREADGROUP BLOCK — the wake mechanism
-//    'leaseMs' => 300_000,     // MUST exceed worst-case handler runtime
-//]);
-//$consumer->run();
+$consumer = $broker->consumer([
+   'handlers' => [
+       'orders.imported' => function (string $body, array $envelope): void {
+           // $envelope: uuid, route, body, attempt, producer, publishedAtMs
+           var_dump($envelope['route'], $envelope['body'], $envelope['producer']);
+       },
+       'orders.sent' => function (string $body, array $envelope): void {
+           // $envelope: uuid, route, body, attempt, producer, publishedAtMs
+           var_dump($envelope['route'], $envelope['body'], $envelope['producer']);
+       },
+   ],
+   'blockMs' => 5_000,       // XREADGROUP BLOCK — the wake mechanism
+   'leaseMs' => 300_000,     // MUST exceed worst-case handler runtime
+]);
+$consumer->run();
 
 // --- outbox demo  --------------------------------------------
 // PDO with the app's transaction scope: local mysql-n (host network, creds from .env).
