@@ -3,12 +3,25 @@
 declare(strict_types=1);
 
 /**
- * Redis broker e2e suite (CLI, hand-rolled; 36 checks).
- * Run one section or all:  docker compose exec app-n php packages/redis-broker/tests.php [section]
- * Sections: publish consume retry dlqoff reclaim depth dedupe bulkhead outbox | all
- * Self-contained: bootstraps from the package's own vendor/autoload.php.
+ * Redis broker e2e suite (CLI, hand-rolled; hand-tally per run).
+ * Run one section or all:  php tests.php [section]
+ * Sections: publish consume retry dlqoff reclaim depth dedupe bulkhead outbox
+ *           resilience failureloss utf8 virgin garbage | all
+ * Self-contained: uses vendor/autoload.php, falls back to a src/ PSR-4 autoloader.
  */
-require_once __DIR__ . '/vendor/autoload.php';
+if (is_file(__DIR__ . '/vendor/autoload.php')) {
+    require_once __DIR__ . '/vendor/autoload.php';
+} else {
+    // Standalone-run fallback: map RedisBroker\ to src/ without a composer install.
+    spl_autoload_register(static function (string $class): void {
+        if (str_starts_with($class, 'RedisBroker\\')) {
+            $path = __DIR__ . '/src/' . str_replace('\\', '/', substr($class, strlen('RedisBroker\\'))) . '.php';
+            if (is_file($path)) {
+                require_once $path;
+            }
+        }
+    });
+}
 
 use RedisBroker\Broker;
 use RedisBroker\Bulkhead;
@@ -479,15 +492,199 @@ function sectionOutbox(\Redis $redis): void
     cleanup($redis, [$key, $brokerFull->queueKey($route)]);
 }
 
+function sectionResilience(\Redis $redis): void
+{
+    // A1: run() must survive a non-connection QueueException (XGROUP on a
+    // WRONGTYPE key), keep its breaker pause, and process once the key is sane.
+    section('resilience');
+    $route = 't.resil.' . uniqid();
+    $broker = brokerWith();
+    $key = $broker->queueKey($route);
+    $doneKey = $key . ':done';
+    $redis->set($key, 'junk-not-a-stream'); // WRONGTYPE trap
+
+    $cmd = PHP_BINARY . ' ' . escapeshellarg(__FILE__) . ' run-probe ' . escapeshellarg($route);
+    $pipes = [];
+    $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    if (!is_resource($proc)) {
+        ok(false, 'resilience: failed to spawn consumer child');
+
+        return;
+    }
+    fclose($pipes[0]);
+    usleep(1_200_000); // first breaker pause is 1s: a dead child died inside the first ensureGroup
+    $status = proc_get_status($proc);
+    ok($status['running'] === true, 'resilience: run() survived the QueueException storm (child still alive)');
+
+    $redis->del($key); // heal the route
+    $broker->producer(['publishTimeoutMs' => 500, 'backoffBaseMs' => 10])->publish($route, 'after-outage');
+
+    $processed = false;
+    for ($i = 0; $i < 20; $i++) {
+        if ($redis->get($doneKey) === 'after-outage') {
+            $processed = true;
+            break;
+        }
+        usleep(400_000); // child retries every 1s..4s under the breaker
+    }
+    ok($processed, 'resilience: consumer processed after the outage healed');
+    $status = proc_get_status($proc);
+    ok($status['running'] === true, 'resilience: run() kept looping after recovery');
+    proc_terminate($proc);
+    proc_close($proc);
+    cleanup($redis, [$key, $doneKey]);
+}
+
+function sectionFailureLoss(\Redis $redis): void
+{
+    // A2: handler failure while the stream holds MORE entries than the cap
+    // (external/manual XADDs) blocks the retry add -> FAIL_LUA returns DROP
+    // with attempts left. Pre-fix that drop is silent; post-fix every DROP is
+    // logged with its attempt info.
+    section('failureloss');
+    $route = 't.floss.' . uniqid();
+    $broker = brokerWith(['maxLen' => 2]);
+    $producer = $broker->producer(['publishTimeoutMs' => 300, 'backoffBaseMs' => 10]);
+    $key = $broker->queueKey($route);
+    $envelope = Envelope::publishNew($route, 'm1'); // attempt 1
+    $redis->xAdd($key, '*', ['p' => $envelope->encode()]);
+    // over-cap litter: external XADDs bypass the Lua gate, XLEN becomes 4
+    foreach (['l1', 'l2', 'l3'] as $litter) {
+        $litterEnvelope = new Envelope(
+            uuid: uniqid('lit-'),
+            route: $route,
+            body: $litter,
+            attempt: 3, // exhausted: drops itself at every pass
+            producer: 'test',
+            publishedAtMs: 0,
+        );
+        $redis->xAdd($key, '*', ['p' => $litterEnvelope->encode()]);
+    }
+
+    $prevLog = (string) ini_get('error_log');
+    $logFile = sys_get_temp_dir() . '/rb_drop_' . uniqid() . '.log';
+    ini_set('error_log', $logFile);
+    $consumer = $broker->consumer([
+        'handlers' => [$route => static function (): void {
+            throw new RuntimeException('always fails');
+        }],
+        'blockMs' => 200,
+        'leaseMs' => 1_000,
+    ]);
+    drain($consumer, 10);
+    ini_set('error_log', $prevLog);
+
+    $earlyAttemptDrops = 0;
+    foreach (file($logFile, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        $line = (string) $line;
+        if (str_contains($line, 'route=' . $route) && preg_match('/attempts=(\d+)/', $line, $m) && $m[1] < 3) {
+            $earlyAttemptDrops++;
+        }
+    }
+    unlink($logFile);
+    ok($earlyAttemptDrops >= 1, 'failureLoss: blocked-retry DROP (attempts left) is logged, got ' . $earlyAttemptDrops);
+    ok((int) $redis->xLen($key) === 0, 'failureLoss: stream drained afterwards');
+    cleanup($redis, [$key]);
+}
+
+function sectionUtf8Body(\Redis $redis): void
+{
+    // A3: invalid-UTF-8 bodies must publish (substitute) instead of killing
+    // the producing loop with a JsonException.
+    section('utf8');
+    $route = 't.utf8.' . uniqid();
+    $broker = brokerWith();
+    $key = $broker->queueKey($route);
+    $producer = $broker->producer(['publishTimeoutMs' => 300, 'backoffBaseMs' => 10]);
+
+    $body = "ok-\xB1\x31\xFF\xFE"; // invalid UTF-8 sequence
+    try {
+        $producer->publish($route, $body);
+        ok(true, 'utf8: invalid-UTF-8 body published');
+    } catch (\JsonException $e) {
+        ok(false, 'utf8: invalid-UTF-8 body published (JsonException: ' . $e->getMessage() . ')');
+    }
+
+    $received = null;
+    $consumer = $broker->consumer([
+        'handlers' => [$route => function (string $body) use (&$received): void {
+            $received = $body;
+        }],
+        'blockMs' => 200,
+    ]);
+    drain($consumer, 10);
+    // each invalid byte becomes U+FFFD (3 UTF-8 bytes), so the received body is
+    // longer than the sent one — assert prefix survived and nothing threw
+    ok(is_string($received) && str_starts_with($received, 'ok-'), 'utf8: body survived the round trip (substituted)');
+    ok((int) $redis->xLen($key) === 0, 'utf8: stream drained');
+    cleanup($redis, [$key]);
+}
+
+function sectionVirginDepth(\Redis $redis): void
+{
+    // B probe: depth() on a route nobody ever consumed must not throw.
+    section('virgin');
+    $route = 't.virgin.' . uniqid();
+    try {
+        $depth = brokerWith()->depth($route);
+        ok($depth === ['waiting' => 0, 'inFlight' => 0, 'dlq' => 0], 'virgin: depth() reports zeros for untouched route');
+    } catch (RedisBroker\QueueException $e) {
+        ok(false, 'virgin: depth() reports zeros for untouched route (threw: ' . $e->getMessage() . ')');
+    }
+}
+
+function sectionGarbageDedupe(\Redis $redis): void
+{
+    // B: a corrupt br:seen:{uuid} marker must not wedge the message into an
+    // endless fail loop; treat it as absent and overwrite.
+    section('garbage');
+    $broker = brokerWith(['retries' => 3]);
+    $route = 't.garbage.' . uniqid();
+    $key = $broker->queueKey($route);
+    $envelope = Envelope::publishNew($route, 'polluted');
+    $redis->xAdd($key, '*', ['p' => $envelope->encode()]);
+    $redis->set('br:seen:' . $envelope->uuid, 'garbage'); // non-numeric marker
+
+    $calls = 0;
+    $consumer = $broker->consumer([
+        'handlers' => [$route => function () use (&$calls): void {
+            $calls++;
+        }],
+        'blockMs' => 200,
+        'leaseMs' => 1_000,
+        'dedupeTtlSec' => 60,
+    ]);
+    drain($consumer, 10);
+
+    ok($calls === 1, 'garbage: corrupt dedupe marker treated as absent, handler ran once, got ' . $calls);
+    ok((int) $redis->xLen($key) === 0, 'garbage: stream drained (no fail loop)');
+    cleanup($redis, [$key, 'br:seen:' . $envelope->uuid]);
+}
+
 // ---------- runner ----------
 
 $redis = (brokerWith())->connection()->redis();
 
-$sections = ['publish', 'consume', 'retry', 'dlqoff', 'reclaim', 'depth', 'dedupe', 'bulkhead', 'outbox'];
+$sections = ['publish', 'consume', 'retry', 'dlqoff', 'reclaim', 'depth', 'dedupe', 'bulkhead', 'outbox', 'resilience', 'failureloss', 'utf8', 'virgin', 'garbage'];
 $section = $argv[1] ?? 'all';
 
 if ($section === 'bulkhead-child') {
     bulkheadChild((string) ($argv[2] ?? '/tmp/bulkhead.log'));
+    exit(0);
+}
+
+if ($section === 'run-probe') {
+    // resilience-child: run() against a (possibly poisoned) route; marks handling in redis
+    $probeRoute = (string) ($argv[2] ?? '');
+    $probe = brokerWith();
+    $probeRedis = $probe->connection()->redis();
+    $probeKey = $probe->queueKey($probeRoute);
+    $probe->consumer([
+        'handlers' => [$probeRoute => static function (string $body) use ($probeRedis, $probeKey): void {
+            $probeRedis->set($probeKey . ':done', $body);
+        }],
+        'blockMs' => 300,
+    ])->run();
     exit(0);
 }
 
@@ -503,6 +700,11 @@ foreach ($toRun as $name) {
         'dedupe' => sectionDedupe($redis),
         'bulkhead' => sectionBulkhead(),
         'outbox' => sectionOutbox($redis),
+        'resilience' => sectionResilience($redis),
+        'failureloss' => sectionFailureLoss($redis),
+        'utf8' => sectionUtf8Body($redis),
+        'virgin' => sectionVirginDepth($redis),
+        'garbage' => sectionGarbageDedupe($redis),
         default => print("unknown section: {$name}\n") && exit(2),
     };
 }

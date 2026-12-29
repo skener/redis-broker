@@ -66,7 +66,10 @@ final class Envelope
                 'lastError' => $this->lastError,
                 'failedAtMs' => $this->failedAtMs,
             ],
-            JSON_THROW_ON_ERROR,
+            // Bodies are opaque strings: substitute illegal UTF-8 so one bad
+            // body can never throw out of publish() and wedge the producer...
+            // truncation only ever affects the body itself.
+            JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR,
         );
     }
 

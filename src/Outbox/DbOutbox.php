@@ -27,24 +27,38 @@ final class DbOutbox implements OutboxStore
         return (string) $this->pdo->lastInsertId();
     }
 
+    /**
+     * Rows are claimed under FOR UPDATE SKIP LOCKED inside a short transaction:
+     * two workers (or a worker + a manual run) never hand out the same row, and
+     * an InnoDB write-lock conflict is skipped instead of blocking.
+     */
     public function claimUnpublished(int $limit): array
     {
-        $stmt = $this->pdo->prepare(
-            "SELECT id, route, body FROM {$this->table} WHERE status = 'pending' ORDER BY id LIMIT ?"
-        );
-        $stmt->bindValue(1, max(1, $limit), \PDO::PARAM_INT);
-        $stmt->execute();
+        $this->pdo->beginTransaction();
+        try {
+            $stmt = $this->pdo->prepare(
+                "SELECT id, route, body FROM {$this->table} WHERE status = 'pending' ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED"
+            );
+            $stmt->bindValue(1, max(1, $limit), \PDO::PARAM_INT);
+            $stmt->execute();
 
-        $rows = [];
-        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-            $rows[] = [
-                'id' => (string) $row['id'],
-                'route' => (string) $row['route'],
-                'body' => is_resource($row['body']) ? (string) stream_get_contents($row['body']) : (string) $row['body'],
-            ];
+            $rows = [];
+            foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $rows[] = [
+                    'id' => (string) $row['id'],
+                    'route' => (string) $row['route'],
+                    'body' => is_resource($row['body']) ? (string) stream_get_contents($row['body']) : (string) $row['body'],
+                ];
+            }
+            $this->pdo->commit();
+
+            return $rows;
+        } catch (\Throwable $error) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $error;
         }
-
-        return $rows;
     }
 
     public function markPublished(array $ids): void

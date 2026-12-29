@@ -42,14 +42,30 @@ final class Bulkhead
         return new self($semaphore);
     }
 
-    /** Acquire a slot (blocking) for the duration of $fn, release in finally. */
-    public function execute(\Closure $fn): mixed
+    /**
+     * Acquire a slot for the duration of $fn, release in finally.
+     * $acquireTimeoutMs bounds the wait: null keeps the legacy blocking
+     * acquire, a positive value polls non-blockingly and throws QueueException
+     * when no slot frees up in time (a wedged publisher must not deadlock
+     * every other producer on the host).
+     */
+    public function execute(\Closure $fn, ?int $acquireTimeoutMs = null): mixed
     {
         if ($this->semaphore === null) {
             return $fn();
         }
-        if (!sem_acquire($this->semaphore)) {
-            throw new QueueException('sem_acquire() failed');
+        if ($acquireTimeoutMs === null || $acquireTimeoutMs < 1) {
+            if (!sem_acquire($this->semaphore)) {
+                throw new QueueException('sem_acquire() failed');
+            }
+        } else {
+            $deadlineUs = microtime(true) * 1_000_000 + $acquireTimeoutMs * 1000;
+            while (!sem_acquire($this->semaphore, true)) {
+                if (microtime(true) * 1_000_000 >= $deadlineUs) {
+                    throw new QueueException("bulkhead: no publisher slot acquired within {$acquireTimeoutMs}ms");
+                }
+                usleep(5_000);
+            }
         }
         try {
             return $fn();

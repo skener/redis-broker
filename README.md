@@ -10,7 +10,7 @@ polling), retries, optional dead-letter queue, optional transactional outbox.
 packages/redis-broker/
 ├─ composer.json, phpstan.neon          # PSR-4 RedisBroker\ → src/; php ^8.5, ext-redis >= 6.3
 ├─ example.php                          # runnable usage cases (argv-selected, self-cleaning)
-├─ tests.php                            # e2e suite — 36 checks, self-contained
+├─ tests.php                            # e2e suite — sections publish..garbage (42 checks), self-contained
 ├─ .env                                 # local copy of the repo .env (outbox example creds)
 ├─ config/
 │  ├─ redis/docker/redis.conf           # durable config, mounted read-only by docker-compose redis-n
@@ -18,7 +18,7 @@ packages/redis-broker/
 │  └─ db/outbox.sql                     # outbox DDL
 └─ src/                                 # Broker, Config, Connection(+ConnectionLost),
                                         # Envelope, Producer, Consumer, Bulkhead,
-                                        # Outbox/{OutboxStore, MysqlOutbox, Relay}, exceptions
+                                        # Outbox/{OutboxStore, DbOutbox, OutBoxWorker}, exceptions
 ```
 
 ## Quick start
@@ -69,21 +69,31 @@ $consumer->run();             // loops forever, survives Redis restarts
   the same way. Producers never overwrite or trim — they stop.
 - **Bulkhead**: `bulkheadMaxPublishers => n` caps concurrent publishers per host/container
   via a SysV semaphore (sem_get/sem_acquire around each Redis call). SEM_UNDO releases
-  slots from killed processes. Requires `ext-sysvsem`; null disables it.
+  slots from killed processes. Requires `ext-sysvsem`; null disables it. The semaphore
+  wait shares the producer's `publishTimeoutMs` deadline — a wedged publisher cannot
+  block every other producer on the host forever (it throws QueueException instead).
 - **Wake**: consumers idle inside `XREADGROUP ... BLOCK` — Redis wakes them on arrival.
   No pub/sub, no polling, idle cost is one blocked read.
 - **Resilience**: `Consumer::run()` survives Redis restarts — consumer groups are
   re-created when a stream reappears (`NOGROUP`) — and paces outages with a minimal
-  circuit breaker: each consecutive connection failure doubles the retry pause
-  (1s, 2s, 4s ... capped at 30s); any successful iteration resets it.
+  circuit breaker: each consecutive failure (connection loss AND recoverable
+  server-state errors surfacing as QueueException, e.g. `-LOADING` after restart,
+  `-READONLY` during failover, `WRONGTYPE` on a clobbered key) doubles the retry
+  pause (1s, 2s, 4s ... capped at 30s); any successful iteration resets it. Every
+  breaker step is logged as "recoverable iteration error". The PEL keeps every
+  re-startable message safe, so retrying the iteration from zero is always sound.
 - **Locks / crash recovery**: an unread entry in the group's pending list (PEL) is the
   per-message lock. `XAUTOCLAIM` re-claims entries idle > `leaseMs` every
   `reclaimEveryMs`, so a crashed consumer's work is redelivered; attempt counts are NOT
-  incremented on claim — only handler failures bump them.
+  incremented on claim — only handler failures bump them. One claim pass touches at most
+  `batchSize` entries (cursor restarts each pass) — large crash backlogs drain at
+  `batchSize` per `reclaimEveryMs` tick.
 - **Retries / DLQ**: on handler throw, the fail script atomically re-enqueues the message
   at the tail with attempt+1 (same uuid); at max attempts it goes to `br:dlq:{route}` with
   `lastError` + `failedAt`, or is dropped (+ error_log) when DLQ is off. Retry at a full
-  stream degrades to DLQ (or drop). DLQ is never auto-trimmed: `XTRIM MAXLEN br:dlq:{route} N`.
+  stream degrades to DLQ (or drop) — and every DROP (with or without attempts left,
+  DLQ on or off) is logged with route, entry id, attempt count and uuid, so a silent
+  loss is impossible. DLQ is never auto-trimmed: `XTRIM MAXLEN br:dlq:{route} N`.
 
 ## Architecture: files ↔ Redis keys ↔ flow
 
@@ -133,12 +143,16 @@ already-started attempt get ACKed and skipped — outbox re-publishes, crashed-b
 redeliveries, and concurrent claims all collapse to one handler execution. A *failed*
 attempt never blocks its retry (a strictly newer attempt always wins the marker).
 
-Two honest limits:
+Three honest limits:
 - If the handler is killed silently mid-run, its reservation makes the outcome unknown —
   that delivery is **not** redone (once wins over redo). Keep the side effect
   transactional with your data if unknown outcomes must redrive.
 - The TTL must outlive the slowest redelivery you expect — at least `leaseMs` + the
   full retry chain.
+- With dedupe on, re-publishing a DLQ'd `toDlq()` envelope (same uuid + attempt) while
+  the marker lives (within TTL) is skipped, not reprocessed — DLQ replay must mint a
+  fresh uuid (or wait out the TTL). A corrupt (non-numeric) `br:seen:{uuid}` marker is
+  treated as absent and overwritten, never a script error.
 
 Without the option, the at-least-once behavior above applies unchanged.
 
@@ -179,7 +193,9 @@ $relay->run();                 // poll -> publish -> mark; at-least-once
 ```
 
 If the relay crashes between publish and mark, the row is re-published next poll — dedupe
-by envelope `uuid` on the consumer side.
+by envelope `uuid` on the consumer side. `claimUnpublished()` selects pending rows under
+`FOR UPDATE SKIP LOCKED` inside a short transaction, so two relays never hand out the
+same row (MySQL 8+).
 
 ## Install / adoption here
 
@@ -199,11 +215,12 @@ to the package suite.
 ## Tests & examples
 
 ```
-docker compose exec app-n php -d display_errors=1 -d error_reporting=E_ALL packages/redis-broker/tests.php [all|publish|consume|retry|dlqoff|reclaim|depth|dedupe|bulkhead|outbox]
-docker compose exec app-n php packages/redis-broker/example.php [produce|consume|dedupe|dlq|depth|outbox|all]
-docker compose exec app-n composer install --working-dir=/var/www/html/packages/redis-broker --no-interaction  # once: brings in phpstan
-docker compose exec app-n sh -c 'cd packages/redis-broker && php vendor/bin/phpstan analyse'                    # after install: level 6, phpVersion 80500 pinned
+php -d display_errors=1 -d error_reporting=E_ALL tests.php [all|publish|consume|retry|dlqoff|reclaim|depth|dedupe|bulkhead|outbox|resilience|failureloss|utf8|virgin|garbage]
 ```
+
+Standalone on the host (phpredis >= 6.3, ext-sysvsem, Redis >= 6.2 for XAUTOCLAIM) or
+`docker compose exec app-n ... packages/redis-broker/tests.php ...` in the app repo. No
+composer install needed — tests.php falls back to its own PSR-4 `src/` autoloader.
 
 `tests/redis_broker_test.php` at the repo root forwards to the package suite.
 

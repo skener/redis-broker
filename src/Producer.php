@@ -47,6 +47,9 @@ LUA;
         while (true) {
             [$status, $value] = $this->bulkhead->execute(
                 fn (): array => $this->attemptPublish(Envelope::publishNew($route, $body)),
+                // the semaphore wait shares the publish deadline: a wedged
+                // publisher never holds back every other producer forever
+                $this->publishTimeoutMs,
             );
             if ($status === 'OK' && is_string($value)) {
                 return $value;
