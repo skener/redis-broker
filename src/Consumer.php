@@ -56,14 +56,16 @@ LUA;
      * ARGV[2] = TTL seconds. The marker value is the highest attempt number
      * already started for this uuid: SET NX wins for fresh deliveries, an
      * existing marker allows only strictly newer attempts (failed attempts
-     * never block their retry), all atomic.
+     * never block their retry), all atomic. A corrupt (non-numeric) marker is
+     * treated as absent and overwritten instead of erroring the script.
      */
     private const DEDUPE_LUA = <<<'LUA'
 if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then
     return 1
 end
 local seen = redis.call('GET', KEYS[1])
-if seen and tonumber(seen) >= tonumber(ARGV[1]) then
+local seenAttempt = tonumber(seen)
+if seenAttempt and seenAttempt >= tonumber(ARGV[1]) then
     return 0
 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
@@ -130,9 +132,14 @@ LUA;
             try {
                 $this->once();
                 $this->breakerPauseMs = null;
-            } catch (\RedisException | ConnectionLostException) {
+            } catch (\RedisException | ConnectionLostException | QueueException $e) {
                 $this->connection->reset();
                 $this->breakerPauseMs = min(30_000_000, max(1_000_000, (int) (($this->breakerPauseMs ?? 500_000) * 2)));
+                error_log(sprintf(
+                    '[redis-broker] consumer: recoverable iteration error paused for %dms: %s',
+                    intdiv($this->breakerPauseMs, 1000),
+                    $e->getMessage(),
+                ));
                 usleep($this->breakerPauseMs);
             }
         }
@@ -235,7 +242,7 @@ LUA;
             $base = $envelope ?? Envelope::publishNew($route, (string) json_encode($raw, JSON_INVALID_UTF8_SUBSTITUTE));
             $dlqEnvelope = $base->toDlq($error->getMessage())->encode();
         }
-        $this->connection->eval(
+        $failOutcome = $this->connection->eval(
             self::FAIL_LUA,
             [$this->config->queueKey($route), $this->config->dlqKey($route)],
             [
@@ -246,8 +253,16 @@ LUA;
                 (string) $this->config->maxLen,
             ],
         );
-        if (!$canRetry && !$this->config->dlq) {
-            error_log(sprintf('[redis-broker] message dropped: route=%s id=%s error=%s', $route, $id, $error->getMessage()));
+
+        if (str_starts_with((string) $failOutcome, 'DROP')) {
+            error_log(sprintf(
+                '[redis-broker] message dropped: route=%s id=%s attempts=%d uuid=%s error=%s',
+                $route,
+                $id,
+                $envelope !== null ? $envelope->attempt : $this->config->retries,
+                $envelope !== null ? $envelope->uuid : 'unknown',
+                $error->getMessage(),
+            ));
         }
     }
 

@@ -47,6 +47,7 @@ LUA;
         while (true) {
             [$status, $value] = $this->bulkhead->execute(
                 fn (): array => $this->attemptPublish(Envelope::publishNew($route, $body)),
+                $this->publishTimeoutMs,
             );
             if ($status === 'OK' && is_string($value)) {
                 return $value;
